@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Zero-dependency CLI for Handmade PPT Rubric v2.4.
+"""Zero-dependency CLI for Handmade PPT Rubric v2.5.
 
 Subcommands:
   guide   Print rubric criteria, anchors, vetoes, signals, and tier thresholds
   scan    Forensic XML/ZIP pre-scan of a .pptx for S1-S13 signals (including
-          non-human URLs/hyperlinks, internal-draft citations, defensive notes,
-          stiff AI coinages, and small-font/dense/multi-tier-heading readability),
-          placeholders, verbatim repetition, leaked AI meta-text, and sampling plan
-  init    Create a blank evidence-backed v2.4 review JSON (auto-activates H1-H9)
+          auto zh/en language detection, bilingual per-slide word budgets,
+          multi-slide unpacking rate, non-human URLs/hyperlinks, internal-draft
+          citations, defensive notes, stiff AI coinages, and small-font/dense/
+          multi-tier-heading readability), placeholders, verbatim repetition,
+          leaked AI meta-text, and sampling plan
+  init    Create a blank evidence-backed v2.5 review JSON (auto-activates H1-H9)
   score   Validate and score a review JSON (Total, Anti-AI, A-H dims, S-D tier, fix_queue)
   diff    Compare two review rounds (deltas in Total, Anti-AI, vetoes, red flags, items)
 """
@@ -27,7 +29,7 @@ import sys
 from xml.etree import ElementTree as ET
 from zipfile import BadZipFile, ZipFile
 
-RUBRIC_JSON = Path(__file__).resolve().parents[1] / "references" / "rubric-v2.4.json"
+RUBRIC_JSON = Path(__file__).resolve().parents[1] / "references" / "rubric-v2.5.json"
 NA = "不适用"
 
 NS = {
@@ -178,9 +180,11 @@ LONG_MODIFIER_RX = re.compile(
     r"|面向[\u4e00-\u9fff、/·]{14,}的[\u4e00-\u9fff]{2,8}"
 )
 
-# S13 readability & heading-stacking patterns
+# S13 readability, bilingual density & heading-stacking patterns
 CJK_CHAR_RX = re.compile(r"[\u4e00-\u9fff]")
 LATIN_WORD_RX = re.compile(r"[A-Za-z0-9]+(?:[-_/'.][A-Za-z0-9]+)*")
+EN_WORD_RX = re.compile(r"[A-Za-z]+(?:[-'][A-Za-z]+)*")
+NUM_TOKEN_RX = re.compile(r"\d+(?:[.,%]\d+)*")
 COLON_LEAD_RX = re.compile(
     r"^[•·▪▸▶■●○\-–—\s]*(?:[①②③④⑤⑥⑦⑧⑨⑩]|\d+[\.、\)）]|[（(]\d+[）)])?\s*([^\s：:]{2,14})[：:]\s*\S"
 )
@@ -188,8 +192,8 @@ COLON_LEAD_RX = re.compile(
 
 def load_rubric(path: Path) -> dict:
     data = json.loads(path.read_text(encoding="utf-8"))
-    if data.get("version") not in ("v2.2", "v2.3", "v2.4"):
-        raise ValueError("仅支持 v2.4（及兼容 v2.2/v2.3）JSON 量表（references/rubric-v2.4.json）。")
+    if data.get("version") not in ("v2.2", "v2.3", "v2.4", "v2.5"):
+        raise ValueError("仅支持 v2.5（及兼容 v2.2–v2.4）JSON 量表（references/rubric-v2.5.json）。")
     return data
 
 
@@ -578,8 +582,21 @@ def _analyze_slide_readability(
         walk(sp_tree)
 
     tot_vis = sum(_visual_char_len(pt) for sh_obj in shapes for pt, _, _ in sh_obj["paras"])
+    non_footer_texts = []
+    for sh_obj in shapes:
+        if sh_obj["y"] is not None and sh_obj["y"] >= 0.90 and not sh_obj["tbl"]:
+            continue
+        for pt, _, _ in sh_obj["paras"]:
+            non_footer_texts.append(pt)
+    nf_joined = "\n".join(non_footer_texts)
+    cjk_cnt_nf = len(CJK_CHAR_RX.findall(nf_joined))
+    en_word_cnt = len(EN_WORD_RX.findall(nf_joined))
+    num_tok_cnt = len(NUM_TOKEN_RX.findall(nf_joined))
+    zh_units = cjk_cnt_nf + en_word_cnt + num_tok_cnt
+
     t_idx = -1
     t_sz = 0.0
+    title_raw = ""
     for si, sh_obj in enumerate(shapes):
         if sh_obj["tbl"]:
             continue
@@ -587,10 +604,13 @@ def _analyze_slide_readability(
         if sh_obj["tph"]:
             t_idx = si
             t_sz = mx
+            title_raw = " ".join(pt for pt, _, _ in sh_obj["paras"])[:60]
             break
         if sh_obj["y"] is not None and sh_obj["y"] < 0.22 and mx > t_sz:
             t_idx = si
             t_sz = mx
+            title_raw = " ".join(pt for pt, _, _ in sh_obj["paras"])[:60]
+    title_norm = re.sub(r"[\s:：\-–—\(\)（）\[\]0-9\.]+$", "", title_raw.strip().lower())
 
     body_pairs: list[tuple[float, float]] = []
     prose_pairs: list[tuple[float, float]] = []
@@ -642,7 +662,6 @@ def _analyze_slide_readability(
 
     body_med = _weighted_percentile(body_pairs, 0.50) if body_pairs else 18.0
     prose_med = _weighted_percentile(prose_pairs, 0.50) if prose_pairs else body_med
-    is_small_dense = (prose_med < 14.0 and tot_vis >= 150) or (prose_med <= 12.5 and tot_vis >= 110)
     heading_stack = (
         (top_sub_layers >= 1 and sec_hdr_boxes >= 3)
         or (sec_hdr_boxes >= 5)
@@ -656,12 +675,15 @@ def _analyze_slide_readability(
 
     return {
         "vis_chars": tot_vis,
+        "cjk_chars": cjk_cnt_nf,
+        "en_words": en_word_cnt,
+        "zh_units": zh_units,
+        "title_norm": title_norm,
         "title_pt": t_sz if t_idx >= 0 else None,
         "body_pairs": body_pairs,
         "body_med_pt": round(body_med, 1),
         "prose_med_pt": round(prose_med, 1),
         "body_boxes": body_boxes,
-        "is_small_dense": is_small_dense,
         "is_heading_overload": is_heading_overload,
         "has_anim": has_anim,
     }
@@ -727,14 +749,18 @@ def scan_pptx(pptx_path: Path) -> dict:
         sentence_slides: dict[str, list[int]] = {}
         same_slide_dups = []
         slide_summaries = []
-        # S13 readability & reading-path accumulators (content slides only, normalized to 7.5" height)
+        # S13 readability, bilingual density & multi-slide unpacking accumulators (normalized to 7.5" height)
         all_body_sz_pairs: list[tuple[float, float]] = []
         all_title_pts: list[float] = []
         content_vis_chars: list[float] = []
+        content_zh_units: list[int] = []
+        content_en_words: list[int] = []
         content_body_boxes: list[int] = []
-        small_dense_slides: list[dict] = []
+        content_rd_records: list[dict] = []
+        vis_slide_titles: list[str] = []
+        vis_cjk_total = 0
+        vis_en_total = 0
         heading_overload_slides: list[dict] = []
-        ultra_dense_350_slides: list[int] = []
         anim_slide_count = 0
         visible_slide_count = 0
         content_slide_count = 0
@@ -772,29 +798,35 @@ def scan_pptx(pptx_path: Path) -> dict:
                 rd = _analyze_slide_readability(
                     root, sw, sh, scale_to_75, master_tx_sizes, layout_size_cache[layout_path]
                 )
+                vis_cjk_total += rd["cjk_chars"]
+                vis_en_total += rd["en_words"]
+                vis_slide_titles.append(rd["title_norm"])
                 if rd["has_anim"]:
                     anim_slide_count += 1
                 if idx > 1 and rd["vis_chars"] >= 15:
                     content_slide_count += 1
                     content_vis_chars.append(rd["vis_chars"])
+                    content_zh_units.append(rd["zh_units"])
+                    content_en_words.append(rd["en_words"])
                     content_body_boxes.append(rd["body_boxes"])
                     all_body_sz_pairs.extend(rd["body_pairs"])
                     if rd["title_pt"] is not None:
                         all_title_pts.append(rd["title_pt"])
-                    if rd["is_small_dense"]:
-                        small_dense_slides.append({
-                            "slide": idx,
-                            "prose_med_pt": rd["prose_med_pt"],
-                            "vis_chars": round(rd["vis_chars"]),
-                        })
+                    content_rd_records.append({
+                        "slide": idx,
+                        "prose_med_pt": rd["prose_med_pt"],
+                        "vis_chars": round(rd["vis_chars"]),
+                        "zh_units": rd["zh_units"],
+                        "en_words": rd["en_words"],
+                    })
                     if rd["is_heading_overload"]:
                         heading_overload_slides.append({
                             "slide": idx,
                             "body_boxes": rd["body_boxes"],
                             "vis_chars": round(rd["vis_chars"]),
+                            "zh_units": rd["zh_units"],
+                            "en_words": rd["en_words"],
                         })
-                    if rd["vis_chars"] >= 350:
-                        ultra_dense_350_slides.append(idx)
 
             if re.search(r"(blank|空白)", layout_name, re.IGNORECASE):
                 blank_count += 1
@@ -984,22 +1016,82 @@ def scan_pptx(pptx_path: Path) -> dict:
     vague_stamp_pct = round(100.0 * len(vague_source_stamp_slides) / total, 1)
     s11_total = len(unhuman_url_hits) + len(internal_cite_hits) + len(defensive_note_hits)
 
-    # S13 readability & reading-path aggregates (height-normalized to 7.5" canvas)
+    # S13 readability, bilingual density & multi-slide unpacking aggregates (normalized to 7.5" canvas)
     cs_cnt = max(1, content_slide_count)
+    cjk_lang_ratio = vis_cjk_total / max(1, vis_cjk_total + vis_en_total * 2)
+    deck_language = "zh" if cjk_lang_ratio >= 0.25 else "en"
+
+    # Consecutive same-title progression rate (excluding static deck-wide headers)
+    title_freq = Counter(t for t in vis_slide_titles if t)
+    deck_wide_headers = {t for t, c in title_freq.items() if c > max(4, visible_slide_count * 0.45)}
+    clean_titles = ["" if t in deck_wide_headers else t for t in vis_slide_titles]
+    same_title_group_idx: set[int] = set()
+    for ti in range(1, len(clean_titles)):
+        if clean_titles[ti] and clean_titles[ti] == clean_titles[ti - 1]:
+            same_title_group_idx.add(ti - 1)
+            same_title_group_idx.add(ti)
+    same_title_prog_pct = round(100.0 * len(same_title_group_idx) / max(1, visible_slide_count), 1)
+    slide_count_tier = "<=25" if visible_slide_count <= 25 else ("26-50" if visible_slide_count <= 50 else ">50")
+
     tot_bw = sum(w for _, w in all_body_sz_pairs) or 1.0
     title_med_pt = round(statistics.median(all_title_pts), 1) if all_title_pts else None
     body_med_pt = round(_weighted_percentile(all_body_sz_pairs, 0.50), 1) if all_body_sz_pairs else None
     body_p25_pt = round(_weighted_percentile(all_body_sz_pairs, 0.25), 1) if all_body_sz_pairs else None
     body_lt14_pct = round(100.0 * sum(w for s, w in all_body_sz_pairs if s < 14.0) / tot_bw, 1) if all_body_sz_pairs else 0.0
     body_ge18_pct = round(100.0 * sum(w for s, w in all_body_sz_pairs if s >= 18.0) / tot_bw, 1) if all_body_sz_pairs else 0.0
+
     med_vis_chars = round(statistics.median(content_vis_chars), 0) if content_vis_chars else 0.0
     p90_vis_chars = round(_percentile(content_vis_chars, 0.90), 0) if content_vis_chars else 0.0
-    dense_250_pct = round(100.0 * sum(1 for c in content_vis_chars if c > 250) / cs_cnt, 1)
-    ultra_dense_350_pct = round(100.0 * len(ultra_dense_350_slides) / cs_cnt, 1)
+    med_zh_units = round(statistics.median(content_zh_units), 0) if content_zh_units else 0.0
+    p90_zh_units = round(_percentile([float(x) for x in content_zh_units], 0.90), 0) if content_zh_units else 0.0
+    over_250_zh_pct = round(100.0 * sum(1 for x in content_zh_units if x > 250) / cs_cnt, 1)
+    over_350_zh_pct = round(100.0 * sum(1 for x in content_zh_units if x >= 350) / cs_cnt, 1)
+
+    med_en_words = round(statistics.median(content_en_words), 0) if content_en_words else 0.0
+    p90_en_words = round(_percentile([float(x) for x in content_en_words], 0.90), 0) if content_en_words else 0.0
+    over_80_en_pct = round(100.0 * sum(1 for x in content_en_words if x > 80) / cs_cnt, 1)
+    over_100_en_pct = round(100.0 * sum(1 for x in content_en_words if x >= 100) / cs_cnt, 1)
+
+    # Language-aware per-slide small-dense & word-overload lists
+    small_dense_slides: list[dict] = []
+    word_overload_slides: list[dict] = []
+    for rec in content_rd_records:
+        pm = rec["prose_med_pt"]
+        if deck_language == "en":
+            is_sd = (pm < 14.0 and rec["en_words"] >= 55) or (pm <= 12.5 and rec["en_words"] >= 40)
+            if rec["en_words"] > 80:
+                word_overload_slides.append({"slide": rec["slide"], "count": rec["en_words"], "unit": "words"})
+        else:
+            is_sd = (pm < 14.0 and rec["zh_units"] >= 150) or (pm <= 12.5 and rec["zh_units"] >= 110)
+            if rec["zh_units"] >= 350:
+                word_overload_slides.append({"slide": rec["slide"], "count": rec["zh_units"], "unit": "zh"})
+        if is_sd:
+            small_dense_slides.append({
+                "slide": rec["slide"],
+                "prose_med_pt": pm,
+                "count": rec["en_words"] if deck_language == "en" else rec["zh_units"],
+                "unit": "words" if deck_language == "en" else "zh",
+            })
+
     med_body_boxes = round(statistics.median(content_body_boxes), 1) if content_body_boxes else 0.0
     small_dense_pct = round(100.0 * len(small_dense_slides) / cs_cnt, 1)
     heading_overload_pct = round(100.0 * len(heading_overload_slides) / cs_cnt, 1)
     anim_pct = round(100.0 * anim_slide_count / max(1, visible_slide_count), 1)
+
+    if deck_language == "en":
+        text_wall_red = (over_100_en_pct >= 35.0 and med_en_words >= 80) or (over_80_en_pct >= 50.0 and med_en_words >= 70)
+        text_wall_warn = over_80_en_pct >= 25.0 and med_en_words >= 55
+        heading_density_ok = med_en_words >= 60
+    else:
+        text_wall_red = (
+            (over_350_zh_pct >= 45.0 and med_zh_units >= 330)
+            or (over_250_zh_pct >= 65.0 and med_zh_units >= 290 and same_title_prog_pct < 15.0 and visible_slide_count <= 30)
+        )
+        text_wall_warn = (
+            (over_350_zh_pct >= 25.0 and med_zh_units >= 260)
+            or (over_250_zh_pct >= 55.0 and same_title_prog_pct < 15.0)
+        )
+        heading_density_ok = med_zh_units >= 180
 
     s_hints = {}
     s_hints["S1"] = 2 if (top_fb_pct >= 50.0 and non_bg_media <= 5) else (1 if top_fb_pct >= 30.0 else 0)
@@ -1033,13 +1125,14 @@ def scan_pptx(pptx_path: Path) -> dict:
         if (
             (small_dense_pct >= 35.0 and body_ge18_pct < 20.0)
             or (small_dense_pct >= 50.0 and body_med_pt is not None and body_med_pt <= 13.0)
-            or (ultra_dense_350_pct >= 50.0 and med_vis_chars >= 350)
+            or text_wall_red
         )
         else (
             1
             if (
                 small_dense_pct >= 20.0
-                or (heading_overload_pct >= 30.0 and med_vis_chars >= 180)
+                or text_wall_warn
+                or (heading_overload_pct >= 30.0 and heading_density_ok)
                 or (body_lt14_pct >= 40.0 and body_ge18_pct < 25.0)
             )
             else 0
@@ -1069,7 +1162,9 @@ def scan_pptx(pptx_path: Path) -> dict:
     return {
         "file": str(pptx_path),
         "total_slides": total,
+        "visible_slides": visible_slide_count,
         "hidden_slides": hidden_slides,
+        "deck_language": deck_language,
         "metrics": {
             "unique_image_media": len(image_media),
             "non_bg_image_media": non_bg_media,
@@ -1079,15 +1174,25 @@ def scan_pptx(pptx_path: Path) -> dict:
             "title_placeholder_pct": title_ph_pct,
             "quarter_pt_font_pct": quarter_pt_pct,
             "tiny_font_under_10pt_pct": tiny_font_pct,
+            "deck_language": deck_language,
+            "visible_slides": visible_slide_count,
+            "slide_count_tier": slide_count_tier,
+            "same_title_progression_pct": same_title_prog_pct,
             "title_median_pt": title_med_pt,
             "body_median_pt": body_med_pt,
             "body_p25_pt": body_p25_pt,
             "body_under_14pt_pct": body_lt14_pct,
             "body_ge_18pt_pct": body_ge18_pct,
+            "median_zh_units_per_slide": med_zh_units,
+            "p90_zh_units_per_slide": p90_zh_units,
+            "over_250_zh_pct": over_250_zh_pct,
+            "over_350_zh_pct": over_350_zh_pct,
+            "median_en_words_per_slide": med_en_words,
+            "p90_en_words_per_slide": p90_en_words,
+            "over_80_en_words_pct": over_80_en_pct,
+            "over_100_en_words_pct": over_100_en_pct,
             "median_chars_per_slide": med_vis_chars,
             "p90_chars_per_slide": p90_vis_chars,
-            "dense_over_250_pct": dense_250_pct,
-            "ultra_dense_over_350_pct": ultra_dense_350_pct,
             "median_body_boxes_per_slide": med_body_boxes,
             "small_dense_slide_pct": small_dense_pct,
             "heading_overload_slide_pct": heading_overload_pct,
@@ -1112,6 +1217,7 @@ def scan_pptx(pptx_path: Path) -> dict:
             "v4_process_warning": s1_6_red_hint >= 2,
             "zero_period_warning": cn_period_per_1k == 0.0,
             "robotic_period_warning": (cn_period_per_1k is not None and cn_period_per_1k >= 25.0),
+            "word_overload_warning": text_wall_red or text_wall_warn,
         },
         "findings": {
             "meta_leaks_or_placeholders": meta_leaks[:20],
@@ -1119,8 +1225,8 @@ def scan_pptx(pptx_path: Path) -> dict:
             "stiff_coinage_hits": stiff_coinage_hits[:25],
             "long_modifier_hits": long_modifier_hits[:15],
             "small_dense_slides": small_dense_slides[:20],
+            "word_overload_slides": word_overload_slides[:20],
             "heading_overload_slides": heading_overload_slides[:20],
-            "ultra_dense_350_slides": ultra_dense_350_slides[:20],
             "unhuman_urls_or_syntax": unhuman_url_hits[:15],
             "internal_workflow_citations": internal_cite_hits[:15],
             "defensive_meta_notes": defensive_note_hits[:15],
@@ -1144,11 +1250,23 @@ def format_scan_summary(res: dict) -> str:
     sh = res["signal_hints"]
     rs = res["risk_summary"]
     f = res["findings"]
+    lang = m.get("deck_language", "zh")
+    lang_lbl = "英文" if lang == "en" else "中文"
+    if lang == "en":
+        density_str = (
+            f"单页中位 {int(m['median_en_words_per_slide'])}词 / P90 {int(m['p90_en_words_per_slide'])}词"
+            f"（>80词 {m['over_80_en_words_pct']}% / ≥100词 {m['over_100_en_words_pct']}%；优秀手工英文多为15–45词）"
+        )
+    else:
+        density_str = (
+            f"单页中位 {int(m['median_zh_units_per_slide'])}字 / P90 {int(m['p90_zh_units_per_slide'])}字"
+            f"（>250字 {m['over_250_zh_pct']}% / ≥350字 {m['over_350_zh_pct']}%）"
+        )
     lines = [
-        f"=== PPTX 客观预检报告（v2.4）：{Path(res['file']).name} ===",
-        f"总页数：{res['total_slides']}（隐藏页：{len(res['hidden_slides'])}）| 独立图片媒体：{m['unique_image_media']}（非底图：{m['non_bg_image_media']}）",
+        f"=== PPTX 客观预检报告（v2.5）：{Path(res['file']).name} ===",
+        f"语言识别：{lang_lbl} | 可见页数：{res['visible_slides']}（总页 {res['total_slides']}，隐藏 {len(res['hidden_slides'])}）| 连续同题拆页：{m['same_title_progression_pct']}% | 独立图片媒体：{m['unique_image_media']}（非底图：{m['non_bg_image_media']}）",
         f"工序指标：满版单底图 {m['top_fullbleed_bg_pct']}% | Blank {m['blank_layout_pct']}% / 标题占位符 {m['title_placeholder_pct']}% | 四分点字号 {m['quarter_pt_font_pct']}% | 备注/正文 {m['notes_body_ratio']}x | 手打错页码 {len(f['hand_pagenum_mismatches'])}页 | 备注[Sxx] {m['notes_cite_tags']} vs 页面 {m['slide_cite_tags']}",
-        f"阅读指标（折算7.5\"高）：标题中位 {m['title_median_pt']}pt | 正文中位 {m['body_median_pt']}pt（<14pt占 {m['body_under_14pt_pct']}% / ≥18pt占 {m['body_ge_18pt_pct']}%）| 单页中位 {int(m['median_chars_per_slide'])}字（>250字 {m['dense_over_250_pct']}%）| 正文框中位 {m['median_body_boxes_per_slide']} | 小字密排页 {m['small_dense_slide_pct']}% | 多级标题重压页 {m['heading_overload_slide_pct']}% | 渐进动画 {m['progressive_anim_pct']}%",
+        f"阅读与控字（折算7.5\"高）：标题中位 {m['title_median_pt']}pt | 正文中位 {m['body_median_pt']}pt（<14pt占 {m['body_under_14pt_pct']}% / ≥18pt占 {m['body_ge_18pt_pct']}%）| {density_str} | 正文框中位 {m['median_body_boxes_per_slide']} | 小字密排页 {m['small_dense_slide_pct']}% | 多级标题重压页 {m['heading_overload_slide_pct']}% | 渐进动画 {m['progressive_anim_pct']}%",
         f"AI味指标：底栏重复 {m['bottom_bar_pct']}% | 大表占比 {m['large_table_pct']}% | 原生柱图占比 {m['native_chart_pct']}% | 中文句号密度 {m['cn_period_per_1k_cjk']}‰ | <10pt碎字 {m['tiny_font_under_10pt_pct']}% | 笼统出处盖章 {m['vague_source_stamp_pct']}% | 生造黑话 {len(f['stiff_coinage_hits'])}处",
         "预判红灯提示（须结合视觉渲染与逐页默读终审）："
         + " ".join(f"{k}={v}" for k, v in sh.items()),
@@ -1159,11 +1277,23 @@ def format_scan_summary(res: dict) -> str:
         lines.append("⚠ [D2 预警] 中文正文 0 句号，疑似文档切页碎词堆砌！")
     if rs["robotic_period_warning"]:
         lines.append("⚠ [D2 预警] 中文句号密度 >=25‰，疑似机械句号迎合腔！")
+    if rs.get("word_overload_warning"):
+        u_lbl = "词" if lang == "en" else "字"
+        sample_wo = ", ".join(f"p{x['slide']}({x['count']}{u_lbl})" for x in f["word_overload_slides"][:6])
+        lines.append(
+            f"⚠ [S13/C3/B2 单页字数超载/硬压页数预警] ({lang_lbl}，同题拆页率 {m['same_title_progression_pct']}%，建议宁多页不挤页拆开展示)：{sample_wo or '多页超档'}"
+        )
     if f["small_dense_slides"] and sh.get("S13", 0) >= 1:
-        sample_sd = ", ".join(f"p{x['slide']}({x['prose_med_pt']}pt/{x['vis_chars']}字)" for x in f["small_dense_slides"][:6])
+        sample_sd = ", ".join(
+            f"p{x['slide']}({x['prose_med_pt']}pt/{x['count']}{'词' if x['unit']=='words' else '字'})"
+            for x in f["small_dense_slides"][:6]
+        )
         lines.append(f"⚠ [S13/C4/C3 字小密排预警] ({len(f['small_dense_slides'])}页)：{sample_sd}")
     if f["heading_overload_slides"] and (sh.get("S13", 0) >= 1 or len(f["heading_overload_slides"]) >= 3):
-        sample_ho = ", ".join(f"p{x['slide']}({x['body_boxes']}框/{x['vis_chars']}字)" for x in f["heading_overload_slides"][:6])
+        sample_ho = ", ".join(
+            f"p{x['slide']}({x['body_boxes']}框/{x['en_words'] if lang=='en' else x['zh_units']}{'词' if lang=='en' else '字'})"
+            for x in f["heading_overload_slides"][:6]
+        )
         lines.append(f"⚠ [S13/D1 多级标题与高密分块预警] ({len(f['heading_overload_slides'])}页)：{sample_ho}")
     if f["stiff_coinage_hits"]:
         sample_sc = ", ".join(f"p{x['slide']}:{x['term']}" for x in f["stiff_coinage_hits"][:10])
@@ -1430,7 +1560,7 @@ def assess(record: dict, rubric: dict) -> dict:
         for d in "ABCDEFGH"
     }
 
-    # 6. Tier & Target verdict (identical to Excel v2.4 formulas!)
+    # 6. Tier & Target verdict (identical to Excel v2.5 formulas!)
     if blocked_vetoes:
         tier = "D 级｜阻断交付"
         target_met = "阻断未达标"
@@ -1581,18 +1711,18 @@ def diff_rounds(a: dict, b: dict) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--rubric", type=Path, default=RUBRIC_JSON, help="v2.4 量表 JSON 路径")
+    parser.add_argument("--rubric", type=Path, default=RUBRIC_JSON, help="v2.5 量表 JSON 路径")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_guide = sub.add_parser("guide", help="输出 v2.4 评分锚点、否决项与指纹规则")
+    p_guide = sub.add_parser("guide", help="输出 v2.5 评分锚点、否决项与指纹规则")
     p_guide.add_argument("--genre", help="按体裁过滤 H 项：01 / 02 / 03 / 04 / other")
     p_guide.add_argument("--format", choices=("md", "json"), default="md")
 
-    p_scan = sub.add_parser("scan", help="无依赖解析 .pptx XML 预检 S1–S13、字号密度、标题套娃、嵌入链接、生造黑话与复读")
+    p_scan = sub.add_parser("scan", help="无依赖解析 .pptx XML 预检 S1–S13、中英字数密度、同题拆页率、字号、标题套娃、嵌入链接、生造黑话与复读")
     p_scan.add_argument("pptx", type=Path, help="待检 .pptx 文件路径")
     p_scan.add_argument("-o", "--output", type=Path, help="完整预检结果写入 JSON 文件")
 
-    p_init = sub.add_parser("init", help="建立一轮 v2.4 空评审记录 JSON")
+    p_init = sub.add_parser("init", help="建立一轮 v2.5 空评审记录 JSON")
     p_init.add_argument("--deck", required=True, help="稿件名或版本号")
     p_init.add_argument("--genre", required=True, help="体裁：01 / 02 / 03 / 04 / other")
     p_init.add_argument("--pages", type=int, required=True, help="本次评审页数（全评或抽检页数）")
