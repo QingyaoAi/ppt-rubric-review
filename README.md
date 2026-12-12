@@ -16,7 +16,7 @@ Most AI-generated slide decks fail in one of six recognizable ways:
 5. **Stiff AI coinages, over-compressed jargon & unreadable prose**: awkward pseudo-executive coinages (`竞合窗口`, `领跑势能`, `前置化解`, `硬任务已压实`, `共享基座`, `队伍底盘`), non-standard four-character abbreviations that force listeners to pause and guess, and stacked multi-clause modifiers that fail a simple read-aloud check.
 6. **Tiny dense text, per-slide word overload, artificial slide compression & multi-level heading nesting**: squeezing a whole talk into 15–25 crammed slides (with 300–500 Chinese characters or 80–120+ English words in `10–13pt` prose per slide and 3–5 competing heading tiers) instead of following how real handmade decks work — **light text per slide (moderately fuller in Chinese, even leaner in English) across as many progressive slides as needed**.
 
-`ppt-rubric-review` encodes the **Handmade PPT Rubric v2.5** into both **pre-creation guardrails (P1–P9)** and a **post-creation forensic scan + visual review + revision loop**.
+`ppt-rubric-review` encodes the **Handmade PPT Rubric v2.5** into an **on-demand forensic scan + visual review + revision loop** (invoked only when you explicitly ask the agent to check or revise a `.pptx` with this skill — not auto-triggered every time you create a deck).
 
 ---
 
@@ -131,7 +131,7 @@ python3 "$SKILL/scripts/rubric.py" diff review/round-01.json review/round-02.jso
 ├── install.sh                                       # Cross-agent installer
 └── skills/
     └── ppt-rubric-review/
-        ├── SKILL.md                                 # Agent runbook (pre-creation rules P1-P9 + post-creation loop)
+        ├── SKILL.md                                 # Agent runbook (explicit-invocation review & revision loop + P1-P9 quality criteria)
         ├── scripts/
         │   └── rubric.py                            # Zero-dependency CLI (guide / scan / init / score / diff)
         └── references/
