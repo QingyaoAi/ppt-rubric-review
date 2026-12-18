@@ -6,7 +6,9 @@ Subcommands:
   scan    Forensic XML/ZIP pre-scan of a .pptx for S1-S13 signals (including
           auto zh/en language detection, bilingual per-slide word budgets,
           multi-slide unpacking rate, non-human URLs/hyperlinks, internal-draft
-          citations, defensive notes, stiff AI coinages, and small-font/dense/
+          citations, defensive notes, stiff AI coinages, color-block overload,
+          bloated outline slides, sub-12.5pt card/body text, cramped wrapping
+          footers, large embedded diagram reminders, and small-font/dense/
           multi-tier-heading readability), placeholders, verbatim repetition,
           leaked AI meta-text, and sampling plan
   init    Create a blank evidence-backed v2.5 review JSON (auto-activates H1-H9)
@@ -188,6 +190,37 @@ NUM_TOKEN_RX = re.compile(r"\d+(?:[.,%]\d+)*")
 COLON_LEAD_RX = re.compile(
     r"^[•·▪▸▶■●○\-–—\s]*(?:[①②③④⑤⑥⑦⑧⑨⑩]|\d+[\.、\)）]|[（(]\d+[）)])?\s*([^\s：:]{2,14})[：:]\s*\S"
 )
+OUTLINE_TITLE_RX = re.compile(
+    r"(?:目录|提纲|大纲|主线|总览|agenda|outline|table\s+of\s+contents|\bcontents\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_nonwhite_solid_fill(sp: ET.Element) -> bool:
+    sppr = sp.find("p:spPr", NS)
+    if sppr is None:
+        return False
+    sf = sppr.find("a:solidFill", NS)
+    if sf is None:
+        return False
+    srgb = sf.find("a:srgbClr", NS)
+    if srgb is not None:
+        val = (srgb.attrib.get("val") or "").upper()
+        if len(val) == 6:
+            try:
+                r, g, b = int(val[0:2], 16), int(val[2:4], 16), int(val[4:6], 16)
+                if r >= 0xFA and g >= 0xFA and b >= 0xFA:
+                    return False
+            except ValueError:
+                pass
+        return True
+    sch = sf.find("a:schemeClr", NS)
+    if sch is not None:
+        val = (sch.attrib.get("val") or "").lower()
+        if val in ("bg1", "lt1") and sch.find("a:lumMod", NS) is None and sch.find("a:shade", NS) is None:
+            return False
+        return True
+    return False
 
 
 def load_rubric(path: Path) -> dict:
@@ -470,7 +503,7 @@ def _analyze_slide_readability(
     """Measure height-normalized body/prose font sizes, density, and multi-tier heading stacking."""
     shapes: list[dict] = []
 
-    def walk(parent: ET.Element) -> None:
+    def walk(parent: ET.Element, in_group: bool = False) -> None:
         for sp in parent.findall("p:sp", NS):
             ph = sp.find(".//p:ph", NS)
             ptype = ph.attrib.get("type", "") if ph is not None else ""
@@ -544,7 +577,7 @@ def _analyze_slide_readability(
                         continue
                     paras.append((ft, runs, lv))
             if paras:
-                shapes.append({"tph": is_tph, "x": x, "y": y, "w": w, "h": h, "paras": paras, "tbl": False})
+                shapes.append({"tph": is_tph, "x": x, "y": y, "w": w, "h": h, "paras": paras, "tbl": False, "in_group": in_group})
 
         for gf in parent.findall("p:graphicFrame", NS):
             tbl = gf.find(".//a:tbl", NS)
@@ -572,10 +605,10 @@ def _analyze_slide_readability(
                     if ft:
                         paras.append((ft, runs, 0))
             if paras:
-                shapes.append({"tph": False, "x": 0.05, "y": 0.25, "w": 0.9, "h": 0.5, "paras": paras, "tbl": True})
+                shapes.append({"tph": False, "x": 0.05, "y": 0.25, "w": 0.9, "h": 0.5, "paras": paras, "tbl": True, "in_group": in_group})
 
         for grp in parent.findall("p:grpSp", NS):
-            walk(grp)
+            walk(grp, in_group=True)
 
     sp_tree = root.find("p:cSld/p:spTree", NS)
     if sp_tree is not None:
@@ -619,6 +652,8 @@ def _analyze_slide_readability(
     sec_hdr_boxes = 0
     sec_hdr_sizes: set[int] = set()
     colon_leads = 0
+    small_card_vis = 0.0
+    small_card_min_pt = 999.0
 
     for si, sh_obj in enumerate(shapes):
         if si == t_idx:
@@ -642,6 +677,9 @@ def _analyze_slide_readability(
                     body_pairs.append((sz, wc))
                     if pv >= 16:
                         prose_pairs.append((sz, wc))
+                    if not sh_obj["tbl"] and not sh_obj.get("in_group") and sz <= 12.5:
+                        small_card_vis += wc
+                        small_card_min_pt = min(small_card_min_pt, sz)
             if not sh_obj["tbl"]:
                 all_b = all(b for _, _, b in runs)
                 mx_s = max(sz for _, sz, _ in runs)
@@ -678,12 +716,15 @@ def _analyze_slide_readability(
         "cjk_chars": cjk_cnt_nf,
         "en_words": en_word_cnt,
         "zh_units": zh_units,
+        "title_raw": title_raw.strip(),
         "title_norm": title_norm,
         "title_pt": t_sz if t_idx >= 0 else None,
         "body_pairs": body_pairs,
         "body_med_pt": round(body_med, 1),
         "prose_med_pt": round(prose_med, 1),
         "body_boxes": body_boxes,
+        "small_card_vis": round(small_card_vis, 1),
+        "small_card_min_pt": round(small_card_min_pt, 1) if small_card_vis > 0 else None,
         "is_heading_overload": is_heading_overload,
         "has_anim": has_anim,
     }
@@ -761,6 +802,12 @@ def scan_pptx(pptx_path: Path) -> dict:
         vis_cjk_total = 0
         vis_en_total = 0
         heading_overload_slides: list[dict] = []
+        color_block_overload_slides: list[dict] = []
+        bloated_outline_slides: list[dict] = []
+        small_card_text_slides: list[dict] = []
+        cramped_footer_slides: list[dict] = []
+        large_diagram_image_slides: list[dict] = []
+        baked_page_image_slides: list[dict] = []
         anim_slide_count = 0
         visible_slide_count = 0
         content_slide_count = 0
@@ -827,6 +874,23 @@ def scan_pptx(pptx_path: Path) -> dict:
                             "zh_units": rd["zh_units"],
                             "en_words": rd["en_words"],
                         })
+                    if rd["small_card_vis"] >= 12.0:
+                        small_card_text_slides.append({
+                            "slide": idx,
+                            "min_pt": rd["small_card_min_pt"],
+                            "chars": round(rd["small_card_vis"]),
+                        })
+                if idx <= 4 and OUTLINE_TITLE_RX.search(rd["title_raw"]):
+                    is_en_outline = rd["cjk_chars"] < 10 and rd["en_words"] >= 45
+                    is_zh_outline = rd["cjk_chars"] >= 10 and rd["zh_units"] >= 120
+                    if is_zh_outline or is_en_outline or rd["body_boxes"] >= 12:
+                        bloated_outline_slides.append({
+                            "slide": idx,
+                            "title": rd["title_raw"][:24],
+                            "zh_units": rd["zh_units"],
+                            "en_words": rd["en_words"],
+                            "body_boxes": rd["body_boxes"],
+                        })
 
             if re.search(r"(blank|空白)", layout_name, re.IGNORECASE):
                 blank_count += 1
@@ -843,7 +907,9 @@ def scan_pptx(pptx_path: Path) -> dict:
             if has_title_ph:
                 title_ph_count += 1
 
-            # Check full-bleed images (S1)
+            # Check full-bleed images (S1) & large static raster images (G1/S1 editability check)
+            max_diag_area_pct = 0.0
+            sum_large_img_pct = 0.0
             for pic in root.findall(".//p:pic", NS):
                 blip = pic.find(".//a:blip", NS)
                 xfrm = pic.find(".//p:spPr/a:xfrm", NS)
@@ -853,13 +919,55 @@ def scan_pptx(pptx_path: Path) -> dict:
                     if emb in srels and ext is not None:
                         cx = int(ext.attrib.get("cx", "0"))
                         cy = int(ext.attrib.get("cy", "0"))
-                        if (cx * cy) / slide_area >= 0.85:
+                        ar = (cx * cy) / slide_area
+                        if ar >= 0.85:
                             img_t = srels[emb][1]
                             fullbleed_img_counter[img_t] += 1
                             fullbleed_slides.setdefault(img_t, []).append(idx)
+                        elif not is_hidden and idx > 1 and ar >= 0.25:
+                            apct = round(ar * 100.0, 1)
+                            max_diag_area_pct = max(max_diag_area_pct, apct)
+                            sum_large_img_pct += apct
+            if max_diag_area_pct > 0.0:
+                cur_zh = rd["zh_units"] if (not is_hidden) else 0
+                cur_en = rd["en_words"] if (not is_hidden) else 0
+                large_diagram_image_slides.append({"slide": idx, "area_pct": max_diag_area_pct, "zh_units": cur_zh})
+                # High-suspicion non-editable baked content slide: large raster image(s) covering >=50% area while native slide text is minimal
+                if sum_large_img_pct >= 50.0 and cur_zh < 60 and cur_en < 25:
+                    baked_page_image_slides.append({"slide": idx, "area_pct": round(sum_large_img_pct, 1), "zh_units": cur_zh})
 
-            # Check shapes: bottom bars (S7), hand-typed page numbers (S5)
+            # Check top-level non-white filled color blocks (S9/E1/C2, excluding grouped vector maps)
+            if not is_hidden and idx > 1:
+                sp_tree_top = root.find("p:cSld/p:spTree", NS)
+                if sp_tree_top is not None:
+                    cb_cnt = 0
+                    cb_area = 0.0
+                    for sp_top in sp_tree_top.findall("p:sp", NS):
+                        if not _is_nonwhite_solid_fill(sp_top):
+                            continue
+                        xf = sp_top.find("p:spPr/a:xfrm", NS)
+                        if xf is None:
+                            continue
+                        ex = xf.find("a:ext", NS)
+                        if ex is None:
+                            continue
+                        w_f = int(ex.attrib.get("cx", "0")) / sw
+                        h_f = int(ex.attrib.get("cy", "0")) / sh
+                        ar_f = w_f * h_f
+                        if w_f < 0.015 or h_f < 0.015 or ar_f < 0.012 or ar_f >= 0.80:
+                            continue
+                        cb_cnt += 1
+                        cb_area += ar_f
+                    if cb_cnt >= 5 or (cb_cnt >= 4 and cb_area >= 0.30):
+                        color_block_overload_slides.append({
+                            "slide": idx,
+                            "blocks": cb_cnt,
+                            "area_pct": round(cb_area * 100.0, 1),
+                        })
+
+            # Check shapes: bottom bars (S7), hand-typed page numbers (S5), cramped wrapping footers (C2/C4)
             has_bottom_bar = False
+            has_cramped_footer = False
             hand_num_found = None
             for sp in root.findall(".//p:sp", NS):
                 xfrm = sp.find("p:spPr/a:xfrm", NS)
@@ -876,9 +984,29 @@ def scan_pptx(pptx_path: Path) -> dict:
                         y = int(off.attrib.get("y", "0"))
                         cx = int(ext.attrib.get("cx", "0"))
                         cy = int(ext.attrib.get("cy", "0"))
-                        # Bottom strip / callout bar: low on slide, wide strip
+                        # Bottom strip / callout bar (S7): filled/bordered banner OR callout-zone bar (exclude transparent <=12.5pt source footnotes at y>=0.91)
                         if y / sh >= 0.78 and cx / sw >= 0.55 and cy / sh <= 0.18 and sp_txt:
-                            has_bottom_bar = True
+                            sp_pr_el = sp.find("p:spPr", NS)
+                            has_fill_or_border = _is_nonwhite_solid_fill(sp) or (
+                                sp_pr_el is not None and sp_pr_el.find("a:ln/a:solidFill", NS) is not None
+                            )
+                            _, sp_szs = _extract_text_runs(sp)
+                            sp_max_pt = (max(sp_szs) / 100.0 * scale_to_75) if sp_szs else 14.0
+                            is_plain_source_footer = (
+                                not has_fill_or_border and (y / sh) >= 0.91 and (cy / sh) <= 0.065 and sp_max_pt <= 12.5
+                            )
+                            if not is_plain_source_footer:
+                                has_bottom_bar = True
+                        # Narrow bottom footer likely wrapping into 2+ lines and cramping canvas
+                        if (
+                            not is_hidden and idx > 1 and sp_txt and not has_sldnum_fld
+                            and 0.86 <= (y / sh) <= 0.96 and (cy / sh) <= 0.10
+                            and 0.20 <= (cx / sw) <= 0.56
+                        ):
+                            f_zh = len(CJK_CHAR_RX.findall(sp_txt)) + len(EN_WORD_RX.findall(sp_txt)) + len(NUM_TOKEN_RX.findall(sp_txt))
+                            f_en = len(EN_WORD_RX.findall(sp_txt))
+                            if f_zh >= 28 or f_en >= 14 or len(sp_paras) >= 2:
+                                has_cramped_footer = True
                         # Corner small integer without slidenum field
                         if (
                             not has_sldnum_fld
@@ -892,6 +1020,8 @@ def scan_pptx(pptx_path: Path) -> dict:
 
             if has_bottom_bar:
                 bottom_bar_slides.append(idx)
+            if has_cramped_footer:
+                cramped_footer_slides.append(idx)
             if hand_num_found is not None:
                 hand_pg_slides += 1
                 if hand_num_found != idx:
@@ -1076,6 +1206,8 @@ def scan_pptx(pptx_path: Path) -> dict:
     med_body_boxes = round(statistics.median(content_body_boxes), 1) if content_body_boxes else 0.0
     small_dense_pct = round(100.0 * len(small_dense_slides) / cs_cnt, 1)
     heading_overload_pct = round(100.0 * len(heading_overload_slides) / cs_cnt, 1)
+    color_block_overload_pct = round(100.0 * len(color_block_overload_slides) / cs_cnt, 1)
+    small_card_text_pct = round(100.0 * len(small_card_text_slides) / cs_cnt, 1)
     anim_pct = round(100.0 * anim_slide_count / max(1, visible_slide_count), 1)
 
     if deck_language == "en":
@@ -1094,7 +1226,11 @@ def scan_pptx(pptx_path: Path) -> dict:
         heading_density_ok = med_zh_units >= 180
 
     s_hints = {}
-    s_hints["S1"] = 2 if (top_fb_pct >= 50.0 and non_bg_media <= 5) else (1 if top_fb_pct >= 30.0 else 0)
+    s_hints["S1"] = (
+        2
+        if ((top_fb_pct >= 50.0 and non_bg_media <= 5) or len(baked_page_image_slides) >= 4)
+        else (1 if (top_fb_pct >= 30.0 or len(baked_page_image_slides) >= 2) else 0)
+    )
     s_hints["S2"] = 2 if (blank_pct >= 80.0 and title_ph_pct <= 10.0) else (1 if blank_pct >= 50.0 else 0)
     s_hints["S3"] = 2 if quarter_pt_pct >= 30.0 else (1 if quarter_pt_pct >= 10.0 else 0)
     s_hints["S4"] = 2 if notes_ratio >= 5.0 else (1 if notes_ratio >= 2.0 else 0)
@@ -1102,7 +1238,15 @@ def scan_pptx(pptx_path: Path) -> dict:
     s_hints["S6"] = 2 if (notes_cite_tags >= 10 and slide_cite_tags == 0) else (1 if notes_cite_tags >= 5 and slide_cite_tags < notes_cite_tags / 3 else 0)
     s_hints["S7"] = 2 if bottom_bar_pct >= 60.0 else (1 if bottom_bar_pct >= 35.0 else 0)
     s_hints["S8"] = 2 if ((large_table_pct >= 25.0 and non_bg_media <= 5) or (chart_pct >= 20.0 and non_bg_media <= 3)) else (1 if (non_bg_media <= 5 and total >= 15) else 0)
-    s_hints["S9"] = 2 if len(buzzword_hits) >= 4 else (1 if len(buzzword_hits) >= 1 else 0)
+    s_hints["S9"] = (
+        2
+        if (len(buzzword_hits) >= 4 or (color_block_overload_pct >= 40.0 and len(color_block_overload_slides) >= 4))
+        else (
+            1
+            if (len(buzzword_hits) >= 1 or (color_block_overload_pct >= 20.0 and len(color_block_overload_slides) >= 2))
+            else 0
+        )
+    )
     s_hints["S10"] = 2 if (len(repeated_boilerplate) >= 2 or len(same_slide_dups) >= 2 or any("被裁掉" in m["match"] or "口径都记在备注" in m["match"] for m in meta_leaks)) else (1 if repeated_boilerplate or same_slide_dups else 0)
     s_hints["S11"] = (
         2
@@ -1196,6 +1340,11 @@ def scan_pptx(pptx_path: Path) -> dict:
             "median_body_boxes_per_slide": med_body_boxes,
             "small_dense_slide_pct": small_dense_pct,
             "heading_overload_slide_pct": heading_overload_pct,
+            "color_block_overload_slide_pct": color_block_overload_pct,
+            "small_card_text_slide_pct": small_card_text_pct,
+            "cramped_footer_slides_count": len(cramped_footer_slides),
+            "large_diagram_image_slides_count": len(large_diagram_image_slides),
+            "baked_page_image_slides_count": len(baked_page_image_slides),
             "progressive_anim_pct": anim_pct,
             "total_body_chars": total_body_chars,
             "total_notes_chars": total_notes_chars,
@@ -1225,8 +1374,14 @@ def scan_pptx(pptx_path: Path) -> dict:
             "stiff_coinage_hits": stiff_coinage_hits[:25],
             "long_modifier_hits": long_modifier_hits[:15],
             "small_dense_slides": small_dense_slides[:20],
+            "small_card_text_slides": small_card_text_slides[:20],
             "word_overload_slides": word_overload_slides[:20],
             "heading_overload_slides": heading_overload_slides[:20],
+            "color_block_overload_slides": color_block_overload_slides[:20],
+            "bloated_outline_slides": bloated_outline_slides[:5],
+            "cramped_footer_slides": cramped_footer_slides[:20],
+            "large_diagram_image_slides": large_diagram_image_slides[:20],
+            "baked_page_image_slides": baked_page_image_slides[:20],
             "unhuman_urls_or_syntax": unhuman_url_hits[:15],
             "internal_workflow_citations": internal_cite_hits[:15],
             "defensive_meta_notes": defensive_note_hits[:15],
@@ -1267,7 +1422,7 @@ def format_scan_summary(res: dict) -> str:
         f"语言识别：{lang_lbl} | 可见页数：{res['visible_slides']}（总页 {res['total_slides']}，隐藏 {len(res['hidden_slides'])}）| 连续同题拆页：{m['same_title_progression_pct']}% | 独立图片媒体：{m['unique_image_media']}（非底图：{m['non_bg_image_media']}）",
         f"工序指标：满版单底图 {m['top_fullbleed_bg_pct']}% | Blank {m['blank_layout_pct']}% / 标题占位符 {m['title_placeholder_pct']}% | 四分点字号 {m['quarter_pt_font_pct']}% | 备注/正文 {m['notes_body_ratio']}x | 手打错页码 {len(f['hand_pagenum_mismatches'])}页 | 备注[Sxx] {m['notes_cite_tags']} vs 页面 {m['slide_cite_tags']}",
         f"阅读与控字（折算7.5\"高）：标题中位 {m['title_median_pt']}pt | 正文中位 {m['body_median_pt']}pt（<14pt占 {m['body_under_14pt_pct']}% / ≥18pt占 {m['body_ge_18pt_pct']}%）| {density_str} | 正文框中位 {m['median_body_boxes_per_slide']} | 小字密排页 {m['small_dense_slide_pct']}% | 多级标题重压页 {m['heading_overload_slide_pct']}% | 渐进动画 {m['progressive_anim_pct']}%",
-        f"AI味指标：底栏重复 {m['bottom_bar_pct']}% | 大表占比 {m['large_table_pct']}% | 原生柱图占比 {m['native_chart_pct']}% | 中文句号密度 {m['cn_period_per_1k_cjk']}‰ | <10pt碎字 {m['tiny_font_under_10pt_pct']}% | 笼统出处盖章 {m['vague_source_stamp_pct']}% | 生造黑话 {len(f['stiff_coinage_hits'])}处",
+        f"AI味指标：底栏重复 {m['bottom_bar_pct']}% | 满屏色块页 {m['color_block_overload_slide_pct']}% | 大表占比 {m['large_table_pct']}% | 原生柱图占比 {m['native_chart_pct']}% | 中文句号密度 {m['cn_period_per_1k_cjk']}‰ | 卡片≤12pt页 {m['small_card_text_slide_pct']}% | 笼统出处盖章 {m['vague_source_stamp_pct']}% | 生造黑话 {len(f['stiff_coinage_hits'])}处",
         "预判红灯提示（须结合视觉渲染与逐页默读终审）："
         + " ".join(f"{k}={v}" for k, v in sh.items()),
     ]
@@ -1295,6 +1450,27 @@ def format_scan_summary(res: dict) -> str:
             for x in f["heading_overload_slides"][:6]
         )
         lines.append(f"⚠ [S13/D1 多级标题与高密分块预警] ({len(f['heading_overload_slides'])}页)：{sample_ho}")
+    if f.get("color_block_overload_slides"):
+        sample_cb = ", ".join(f"p{x['slide']}({x['blocks']}块/{x['area_pct']}%)" for x in f["color_block_overload_slides"][:6])
+        lines.append(f"⚠ [S9/E1/C2 满屏色块/底色卡片偏多预警] ({len(f['color_block_overload_slides'])}页，建议改纯白底+极细分隔线留白)：{sample_cb}")
+    if f.get("bloated_outline_slides"):
+        sample_ol = ", ".join(
+            f"p{x['slide']}「{x['title']}」({x['en_words'] if lang=='en' else x['zh_units']}{'词' if lang=='en' else '字'})"
+            for x in f["bloated_outline_slides"]
+        )
+        lines.append(f"⚠ [B3/D1 目录页冗杂预警] (目录页建议只留简洁一级章标题)：{sample_ol}")
+    if f.get("small_card_text_slides"):
+        sample_sc2 = ", ".join(f"p{x['slide']}(min {x['min_pt']}pt/{x['chars']}字)" for x in f["small_card_text_slides"][:6])
+        lines.append(f"⚠ [C4/S13 卡片/说明含 ≤12pt 小字预警] ({len(f['small_card_text_slides'])}页，建议辅标提至 14–15pt)：{sample_sc2}")
+    if f.get("cramped_footer_slides"):
+        sample_cf = ", ".join(f"p{s}" for s in f["cramped_footer_slides"][:8])
+        lines.append(f"⚠ [C2/C4 局促折行页脚预警] ({len(f['cramped_footer_slides'])}页，建议拉宽压成贴底单行并释放主区边距)：{sample_cf}")
+    if f.get("baked_page_image_slides"):
+        sample_bk = ", ".join(f"p{x['slide']}({x['area_pct']}%图/{x['zh_units']}原生字)" for x in f["baked_page_image_slides"][:8])
+        lines.append(f"⚠ [S1/G1 疑似整页/大半页不可编辑静态图预警] ({len(f['baked_page_image_slides'])}页，仅真实照片/界面截图/证书/论文原图可用位图；若是自绘流程图/架构图/排版图必须改为 PPT 原生可编辑形状与文本框)：{sample_bk}")
+    if f.get("large_diagram_image_slides"):
+        sample_dg = ", ".join(f"p{x['slide']}({x['area_pct']}%)" for x in f["large_diagram_image_slides"][:8])
+        lines.append(f"ℹ [G1/C4 大面积静态图片核查] ({len(f['large_diagram_image_slides'])}页含 ≥25% 面积位图，请确认均为真实照片/界面截图/证书/论文原图而非不可编辑自绘图，且投屏清晰)：{sample_dg}")
     if f["stiff_coinage_hits"]:
         sample_sc = ", ".join(f"p{x['slide']}:{x['term']}" for x in f["stiff_coinage_hits"][:10])
         lines.append(f"⚠ [S12/D2 生造黑话/晦涩词预警] ({len(f['stiff_coinage_hits'])}处)：{sample_sc}")
@@ -1718,7 +1894,7 @@ def main() -> int:
     p_guide.add_argument("--genre", help="按体裁过滤 H 项：01 / 02 / 03 / 04 / other")
     p_guide.add_argument("--format", choices=("md", "json"), default="md")
 
-    p_scan = sub.add_parser("scan", help="无依赖解析 .pptx XML 预检 S1–S13、中英字数密度、同题拆页率、字号、标题套娃、嵌入链接、生造黑话与复读")
+    p_scan = sub.add_parser("scan", help="无依赖解析 .pptx XML 预检 S1–S13、中英字数密度、同题拆页率、满屏色块、目录页冗杂、卡片 ≤12pt 小字、局促页脚、嵌入大图清单、标题套娃、嵌入链接、生造黑话与复读")
     p_scan.add_argument("pptx", type=Path, help="待检 .pptx 文件路径")
     p_scan.add_argument("-o", "--output", type=Path, help="完整预检结果写入 JSON 文件")
 
