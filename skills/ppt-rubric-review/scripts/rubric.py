@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency CLI for Handmade PPT Rubric v2.5.
+"""Zero-dependency CLI for Handmade PPT Rubric v2.6.
 
 Subcommands:
   guide   Print rubric criteria, anchors, vetoes, signals, and tier thresholds
@@ -7,11 +7,11 @@ Subcommands:
           auto zh/en language detection, bilingual per-slide word budgets,
           multi-slide unpacking rate, non-human URLs/hyperlinks, internal-draft
           citations, defensive notes, stiff AI coinages, color-block overload,
-          bloated outline slides, sub-12.5pt card/body text, cramped wrapping
-          footers, large embedded diagram reminders, and small-font/dense/
-          multi-tier-heading readability), placeholders, verbatim repetition,
-          leaked AI meta-text, and sampling plan
-  init    Create a blank evidence-backed v2.5 review JSON (auto-activates H1-H9)
+          rainbow/over-colored text restraint, bloated outline slides,
+          sub-12.5pt card/body text, cramped wrapping footers, large embedded
+          diagram reminders, and small-font/dense/multi-tier-heading readability),
+          placeholders, verbatim repetition, leaked AI meta-text, and sampling plan
+  init    Create a blank evidence-backed v2.6 review JSON (auto-activates H1-H9)
   score   Validate and score a review JSON (Total, Anti-AI, A-H dims, S-D tier, fix_queue)
   diff    Compare two review rounds (deltas in Total, Anti-AI, vetoes, red flags, items)
 """
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import colorsys
 from decimal import Decimal
 from fractions import Fraction
 import json
@@ -31,7 +32,7 @@ import sys
 from xml.etree import ElementTree as ET
 from zipfile import BadZipFile, ZipFile
 
-RUBRIC_JSON = Path(__file__).resolve().parents[1] / "references" / "rubric-v2.5.json"
+RUBRIC_JSON = Path(__file__).resolve().parents[1] / "references" / "rubric-v2.6.json"
 NA = "不适用"
 
 NS = {
@@ -223,10 +224,257 @@ def _is_nonwhite_solid_fill(sp: ET.Element) -> bool:
     return False
 
 
+_PRST_RGB = {
+    "black": (0, 0, 0), "white": (255, 255, 255), "red": (255, 0, 0),
+    "dkRed": (139, 0, 0), "green": (0, 128, 0), "dkGreen": (0, 100, 0),
+    "blue": (0, 0, 255), "dkBlue": (0, 0, 139), "navy": (0, 0, 128),
+    "yellow": (255, 255, 0), "orange": (255, 165, 0), "purple": (128, 0, 128),
+    "gray": (128, 128, 128), "grey": (128, 128, 128), "dkGray": (169, 169, 169),
+    "ltGray": (211, 211, 211), "silver": (192, 192, 192), "maroon": (128, 0, 0),
+    "teal": (0, 128, 128), "cyan": (0, 255, 255), "magenta": (255, 0, 255),
+}
+
+_DEFAULT_THEME_SCHEME = {
+    "dk1": (0, 0, 0), "lt1": (255, 255, 255), "dk2": (68, 84, 106),
+    "lt2": (231, 230, 230), "accent1": (68, 114, 196), "accent2": (237, 125, 49),
+    "accent3": (165, 165, 165), "accent4": (255, 192, 0), "accent5": (91, 155, 213),
+    "accent6": (112, 173, 71), "hlink": (5, 99, 193), "folHlink": (149, 79, 114),
+}
+
+_HUE_ZH = {
+    "red": "红", "orange_gold": "橙金", "yellow": "黄",
+    "green": "绿", "teal_cyan": "青", "blue": "蓝", "purple": "紫",
+}
+
+
+def _hex_to_rgb(val: str) -> tuple[int, int, int] | None:
+    h = (val or "").strip().lstrip("#")
+    if len(h) != 6:
+        return None
+    try:
+        return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+    except ValueError:
+        return None
+
+
+def _apply_clr_transforms(rgb: tuple[int, int, int], clr_el: ET.Element) -> tuple[int, int, int]:
+    r, g, b = rgb[0] / 255.0, rgb[1] / 255.0, rgb[2] / 255.0
+    tint = clr_el.find("a:tint", NS)
+    if tint is not None and "val" in tint.attrib:
+        t = int(tint.attrib["val"]) / 100000.0
+        r, g, b = r * t + (1.0 - t), g * t + (1.0 - t), b * t + (1.0 - t)
+    shade = clr_el.find("a:shade", NS)
+    if shade is not None and "val" in shade.attrib:
+        s = int(shade.attrib["val"]) / 100000.0
+        r, g, b = r * s, g * s, b * s
+    lum_mod = clr_el.find("a:lumMod", NS)
+    lum_off = clr_el.find("a:lumOff", NS)
+    if lum_mod is not None or lum_off is not None:
+        h, l, s = colorsys.rgb_to_hls(r, g, b)
+        if lum_mod is not None and "val" in lum_mod.attrib:
+            l = l * (int(lum_mod.attrib["val"]) / 100000.0)
+        if lum_off is not None and "val" in lum_off.attrib:
+            l = l + (int(lum_off.attrib["val"]) / 100000.0)
+        l = max(0.0, min(1.0, l))
+        r, g, b = colorsys.hls_to_rgb(h, l, s)
+    return (
+        max(0, min(255, int(round(r * 255)))),
+        max(0, min(255, int(round(g * 255)))),
+        max(0, min(255, int(round(b * 255)))),
+    )
+
+
+def _parse_theme_colors(zf: ZipFile, names: set[str]) -> tuple[dict[str, tuple[int, int, int]], dict[str, str]]:
+    scheme = dict(_DEFAULT_THEME_SCHEME)
+    theme_files = sorted(n for n in names if re.match(r"ppt/theme/theme\d+\.xml$", n))
+    if theme_files:
+        try:
+            troot = ET.fromstring(zf.read(theme_files[0]))
+            clr_scheme = troot.find(".//a:clrScheme", NS)
+            if clr_scheme is not None:
+                for child in clr_scheme:
+                    tag = child.tag.split("}")[-1]
+                    srgb = child.find("a:srgbClr", NS)
+                    sysc = child.find("a:sysClr", NS)
+                    if srgb is not None and "val" in srgb.attrib:
+                        rgb = _hex_to_rgb(srgb.attrib["val"])
+                        if rgb:
+                            scheme[tag] = rgb
+                    elif sysc is not None and "lastClr" in sysc.attrib:
+                        rgb = _hex_to_rgb(sysc.attrib["lastClr"])
+                        if rgb:
+                            scheme[tag] = rgb
+        except ET.ParseError:
+            pass
+    cmap = {
+        "bg1": "lt1", "tx1": "dk1", "bg2": "lt2", "tx2": "dk2",
+        "accent1": "accent1", "accent2": "accent2", "accent3": "accent3",
+        "accent4": "accent4", "accent5": "accent5", "accent6": "accent6",
+        "hlink": "hlink", "folHlink": "folHlink",
+    }
+    masters = sorted(n for n in names if re.match(r"ppt/slideMasters/slideMaster\d+\.xml$", n))
+    if masters:
+        try:
+            mroot = ET.fromstring(zf.read(masters[0]))
+            el = mroot.find("p:clrMap", NS)
+            if el is not None:
+                for k, v in el.attrib.items():
+                    cmap[k] = v
+        except ET.ParseError:
+            pass
+    return scheme, cmap
+
+
+def _resolve_solid_fill_rgb(
+    fill_el: ET.Element | None,
+    scheme: dict[str, tuple[int, int, int]],
+    cmap: dict[str, str],
+) -> tuple[int, int, int] | None:
+    if fill_el is None:
+        return None
+    srgb = fill_el.find("a:srgbClr", NS)
+    if srgb is not None and "val" in srgb.attrib:
+        rgb = _hex_to_rgb(srgb.attrib["val"])
+        return _apply_clr_transforms(rgb, srgb) if rgb else None
+    sch = fill_el.find("a:schemeClr", NS)
+    if sch is not None and "val" in sch.attrib:
+        key = sch.attrib["val"]
+        rgb = scheme.get(cmap.get(key, key))
+        return _apply_clr_transforms(rgb, sch) if rgb else None
+    prst = fill_el.find("a:prstClr", NS)
+    if prst is not None and "val" in prst.attrib:
+        rgb = _PRST_RGB.get(prst.attrib["val"])
+        return _apply_clr_transforms(rgb, prst) if rgb else None
+    sysc = fill_el.find("a:sysClr", NS)
+    if sysc is not None and "lastClr" in sysc.attrib:
+        rgb = _hex_to_rgb(sysc.attrib["lastClr"])
+        return _apply_clr_transforms(rgb, sysc) if rgb else None
+    return None
+
+
+def _classify_text_rgb(rgb: tuple[int, int, int]) -> tuple[bool, str]:
+    """Return (is_chromatic, hue_family). Neutral ink (black/gray/white/dark charcoal) returns (False, 'neutral')."""
+    r, g, b = rgb
+    mx, mn = max(r, g, b), min(r, g, b)
+    chroma = mx - mn
+    h, s, _ = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
+    lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+    if chroma <= 22 or (s <= 0.14 and chroma <= 32):
+        return (False, "neutral")
+    if lum <= 0.28 and chroma <= 42 and s <= 0.42:
+        return (False, "neutral")
+    deg = h * 360.0
+    if deg < 16 or deg >= 338:
+        fam = "red"
+    elif deg < 46:
+        fam = "orange_gold"
+    elif deg < 72:
+        fam = "yellow"
+    elif deg < 158:
+        fam = "green"
+    elif deg < 196:
+        fam = "teal_cyan"
+    elif deg < 258:
+        fam = "blue"
+    else:
+        fam = "purple"
+    return (True, fam)
+
+
+def _analyze_slide_font_colors(
+    root: ET.Element,
+    sh: int,
+    scheme: dict[str, tuple[int, int, int]],
+    cmap: dict[str, str],
+) -> dict:
+    """Measure non-title, non-footer, non-grouped body & prose text color restraint (S9/E1/E3)."""
+    body_chars = 0
+    body_chrom = 0
+    body_hues: Counter[str] = Counter()
+    prose_chars = 0
+    prose_chrom = 0
+    prose_hues: Counter[str] = Counter()
+
+    def proc_txb(txb: ET.Element) -> None:
+        nonlocal body_chars, body_chrom, prose_chars, prose_chrom
+        for p in txb.findall("a:p", NS):
+            p_txt = "".join((r.find("a:t", NS).text or "") for r in p.findall("a:r", NS))
+            p_len = len(re.sub(r"\s+", "", p_txt))
+            is_prose = p_len >= 10
+            ppr = p.find("a:pPr", NS)
+            p_def_rgb = (
+                _resolve_solid_fill_rgb(ppr.find("a:defRPr/a:solidFill", NS), scheme, cmap)
+                if ppr is not None
+                else None
+            )
+            for r in p.findall("a:r", NS):
+                t_el = r.find("a:t", NS)
+                if t_el is None or not t_el.text:
+                    continue
+                n = len(re.sub(r"\s+", "", t_el.text))
+                if n == 0:
+                    continue
+                rpr = r.find("a:rPr", NS)
+                if rpr is not None and rpr.find("a:hlinkClick", NS) is not None:
+                    continue
+                rgb = (
+                    _resolve_solid_fill_rgb(rpr.find("a:solidFill", NS), scheme, cmap)
+                    if rpr is not None
+                    else None
+                )
+                if rgb is None:
+                    rgb = p_def_rgb if p_def_rgb is not None else (0, 0, 0)
+                is_ch, fam = _classify_text_rgb(rgb)
+                body_chars += n
+                if is_ch:
+                    body_chrom += n
+                    body_hues[fam] += n
+                if is_prose:
+                    prose_chars += n
+                    if is_ch:
+                        prose_chrom += n
+                        prose_hues[fam] += n
+
+    sp_tree = root.find("p:cSld/p:spTree", NS)
+    if sp_tree is not None:
+        for sp in sp_tree.findall("p:sp", NS):
+            ph = sp.find(".//p:ph", NS)
+            ptype = ph.attrib.get("type", "") if ph is not None else ""
+            if ptype in ("sldNum", "ftr", "dt", "title", "ctrTitle"):
+                continue
+            xf = sp.find("p:spPr/a:xfrm", NS)
+            if xf is not None:
+                off = xf.find("a:off", NS)
+                ext = xf.find("a:ext", NS)
+                y_f = int(off.attrib.get("y", "0")) / sh if off is not None else 0.5
+                h_f = int(ext.attrib.get("cy", "0")) / sh if ext is not None else 0.2
+                if (y_f < 0.14 and h_f < 0.18) or y_f >= 0.89:
+                    continue
+            txb = sp.find("p:txBody", NS)
+            if txb is not None:
+                proc_txb(txb)
+        for gf in sp_tree.findall("p:graphicFrame", NS):
+            tbl = gf.find(".//a:tbl", NS)
+            if tbl is not None:
+                for tc in tbl.findall(".//a:tc", NS):
+                    txb = tc.find("a:txBody", NS)
+                    if txb is not None:
+                        proc_txb(txb)
+
+    return {
+        "body_chars": body_chars,
+        "body_chrom": body_chrom,
+        "body_hues": body_hues,
+        "prose_chars": prose_chars,
+        "prose_chrom": prose_chrom,
+        "prose_hues": prose_hues,
+    }
+
+
 def load_rubric(path: Path) -> dict:
     data = json.loads(path.read_text(encoding="utf-8"))
-    if data.get("version") not in ("v2.2", "v2.3", "v2.4", "v2.5"):
-        raise ValueError("仅支持 v2.5（及兼容 v2.2–v2.4）JSON 量表（references/rubric-v2.5.json）。")
+    if data.get("version") not in ("v2.2", "v2.3", "v2.4", "v2.5", "v2.6"):
+        raise ValueError("仅支持 v2.6（及兼容 v2.2–v2.5）JSON 量表（references/rubric-v2.6.json）。")
     return data
 
 
@@ -801,8 +1049,17 @@ def scan_pptx(pptx_path: Path) -> dict:
         vis_slide_titles: list[str] = []
         vis_cjk_total = 0
         vis_en_total = 0
+        theme_scheme, theme_cmap = _parse_theme_colors(zf, names)
         heading_overload_slides: list[dict] = []
         color_block_overload_slides: list[dict] = []
+        rainbow_text_slides: list[dict] = []
+        prose_rainbow_slide_cnt = 0
+        heavy_colored_prose_slide_cnt = 0
+        color_body_slide_cnt = 0
+        color_prose_slide_cnt = 0
+        tot_color_body_chars = 0
+        tot_color_chrom_chars = 0
+        deck_text_hue_chars: Counter[str] = Counter()
         bloated_outline_slides: list[dict] = []
         small_card_text_slides: list[dict] = []
         cramped_footer_slides: list[dict] = []
@@ -964,6 +1221,32 @@ def scan_pptx(pptx_path: Path) -> dict:
                             "blocks": cb_cnt,
                             "area_pct": round(cb_area * 100.0, 1),
                         })
+
+            # Check body & prose text-color restraint (S9/E1/E3)
+            if not is_hidden and idx > 1:
+                fc = _analyze_slide_font_colors(root, sh, theme_scheme, theme_cmap)
+                tot_color_body_chars += fc["body_chars"]
+                tot_color_chrom_chars += fc["body_chrom"]
+                deck_text_hue_chars.update(fc["body_hues"])
+                if fc["body_chars"] >= 15:
+                    color_body_slide_cnt += 1
+                    sig_bh = sorted(
+                        (f for f, c in fc["body_hues"].items() if c >= 4),
+                        key=lambda k: -fc["body_hues"][k],
+                    )
+                    if len(sig_bh) >= 3:
+                        rainbow_text_slides.append({
+                            "slide": idx,
+                            "hues": sig_bh,
+                            "chrom_pct": round(100.0 * fc["body_chrom"] / fc["body_chars"], 1),
+                        })
+                if fc["prose_chars"] >= 15:
+                    color_prose_slide_cnt += 1
+                    sig_ph = [f for f, c in fc["prose_hues"].items() if c >= 4]
+                    if len(sig_ph) >= 3:
+                        prose_rainbow_slide_cnt += 1
+                    if fc["prose_chars"] >= 20 and (fc["prose_chrom"] / fc["prose_chars"]) >= 0.50:
+                        heavy_colored_prose_slide_cnt += 1
 
             # Check shapes: bottom bars (S7), hand-typed page numbers (S5), cramped wrapping footers (C2/C4)
             has_bottom_bar = False
@@ -1207,6 +1490,23 @@ def scan_pptx(pptx_path: Path) -> dict:
     small_dense_pct = round(100.0 * len(small_dense_slides) / cs_cnt, 1)
     heading_overload_pct = round(100.0 * len(heading_overload_slides) / cs_cnt, 1)
     color_block_overload_pct = round(100.0 * len(color_block_overload_slides) / cs_cnt, 1)
+    body_chrom_text_pct = round(100.0 * tot_color_chrom_chars / max(1, tot_color_body_chars), 1)
+    body_neutral_text_pct = round(100.0 - body_chrom_text_pct, 1) if tot_color_body_chars else 100.0
+    rainbow_text_pct = round(100.0 * len(rainbow_text_slides) / max(1, color_body_slide_cnt), 1)
+    prose_rainbow_pct = round(100.0 * prose_rainbow_slide_cnt / max(1, color_prose_slide_cnt), 1)
+    heavy_colored_prose_pct = round(100.0 * heavy_colored_prose_slide_cnt / max(1, color_prose_slide_cnt), 1)
+    deck_major_text_hues = [
+        f for f, c in deck_text_hue_chars.most_common()
+        if tot_color_body_chars and (c / tot_color_body_chars) >= 0.02
+    ]
+    rainbow_s9_red = (
+        (rainbow_text_pct >= 35.0 and prose_rainbow_pct >= 30.0 and len(rainbow_text_slides) >= 4)
+        or (rainbow_text_pct >= 30.0 and prose_rainbow_pct >= 20.0 and len(rainbow_text_slides) >= 4 and body_chrom_text_pct >= 50.0)
+    )
+    rainbow_s9_warn = (
+        (rainbow_text_pct >= 15.0 and len(rainbow_text_slides) >= 3)
+        or (body_chrom_text_pct >= 38.0 and len(deck_major_text_hues) >= 3 and heavy_colored_prose_pct >= 25.0)
+    )
     small_card_text_pct = round(100.0 * len(small_card_text_slides) / cs_cnt, 1)
     anim_pct = round(100.0 * anim_slide_count / max(1, visible_slide_count), 1)
 
@@ -1240,10 +1540,18 @@ def scan_pptx(pptx_path: Path) -> dict:
     s_hints["S8"] = 2 if ((large_table_pct >= 25.0 and non_bg_media <= 5) or (chart_pct >= 20.0 and non_bg_media <= 3)) else (1 if (non_bg_media <= 5 and total >= 15) else 0)
     s_hints["S9"] = (
         2
-        if (len(buzzword_hits) >= 4 or (color_block_overload_pct >= 40.0 and len(color_block_overload_slides) >= 4))
+        if (
+            len(buzzword_hits) >= 4
+            or (color_block_overload_pct >= 40.0 and len(color_block_overload_slides) >= 4)
+            or rainbow_s9_red
+        )
         else (
             1
-            if (len(buzzword_hits) >= 1 or (color_block_overload_pct >= 20.0 and len(color_block_overload_slides) >= 2))
+            if (
+                len(buzzword_hits) >= 1
+                or (color_block_overload_pct >= 20.0 and len(color_block_overload_slides) >= 2)
+                or rainbow_s9_warn
+            )
             else 0
         )
     )
@@ -1341,6 +1649,12 @@ def scan_pptx(pptx_path: Path) -> dict:
             "small_dense_slide_pct": small_dense_pct,
             "heading_overload_slide_pct": heading_overload_pct,
             "color_block_overload_slide_pct": color_block_overload_pct,
+            "body_neutral_text_pct": body_neutral_text_pct,
+            "body_chromatic_text_pct": body_chrom_text_pct,
+            "rainbow_text_slide_pct": rainbow_text_pct,
+            "prose_rainbow_slide_pct": prose_rainbow_pct,
+            "heavy_colored_prose_slide_pct": heavy_colored_prose_pct,
+            "deck_major_text_hues": deck_major_text_hues,
             "small_card_text_slide_pct": small_card_text_pct,
             "cramped_footer_slides_count": len(cramped_footer_slides),
             "large_diagram_image_slides_count": len(large_diagram_image_slides),
@@ -1378,6 +1692,7 @@ def scan_pptx(pptx_path: Path) -> dict:
             "word_overload_slides": word_overload_slides[:20],
             "heading_overload_slides": heading_overload_slides[:20],
             "color_block_overload_slides": color_block_overload_slides[:20],
+            "rainbow_text_slides": rainbow_text_slides[:20],
             "bloated_outline_slides": bloated_outline_slides[:5],
             "cramped_footer_slides": cramped_footer_slides[:20],
             "large_diagram_image_slides": large_diagram_image_slides[:20],
@@ -1418,11 +1733,11 @@ def format_scan_summary(res: dict) -> str:
             f"（>250字 {m['over_250_zh_pct']}% / ≥350字 {m['over_350_zh_pct']}%）"
         )
     lines = [
-        f"=== PPTX 客观预检报告（v2.5）：{Path(res['file']).name} ===",
+        f"=== PPTX 客观预检报告（v2.6）：{Path(res['file']).name} ===",
         f"语言识别：{lang_lbl} | 可见页数：{res['visible_slides']}（总页 {res['total_slides']}，隐藏 {len(res['hidden_slides'])}）| 连续同题拆页：{m['same_title_progression_pct']}% | 独立图片媒体：{m['unique_image_media']}（非底图：{m['non_bg_image_media']}）",
         f"工序指标：满版单底图 {m['top_fullbleed_bg_pct']}% | Blank {m['blank_layout_pct']}% / 标题占位符 {m['title_placeholder_pct']}% | 四分点字号 {m['quarter_pt_font_pct']}% | 备注/正文 {m['notes_body_ratio']}x | 手打错页码 {len(f['hand_pagenum_mismatches'])}页 | 备注[Sxx] {m['notes_cite_tags']} vs 页面 {m['slide_cite_tags']}",
         f"阅读与控字（折算7.5\"高）：标题中位 {m['title_median_pt']}pt | 正文中位 {m['body_median_pt']}pt（<14pt占 {m['body_under_14pt_pct']}% / ≥18pt占 {m['body_ge_18pt_pct']}%）| {density_str} | 正文框中位 {m['median_body_boxes_per_slide']} | 小字密排页 {m['small_dense_slide_pct']}% | 多级标题重压页 {m['heading_overload_slide_pct']}% | 渐进动画 {m['progressive_anim_pct']}%",
-        f"AI味指标：底栏重复 {m['bottom_bar_pct']}% | 满屏色块页 {m['color_block_overload_slide_pct']}% | 大表占比 {m['large_table_pct']}% | 原生柱图占比 {m['native_chart_pct']}% | 中文句号密度 {m['cn_period_per_1k_cjk']}‰ | 卡片≤12pt页 {m['small_card_text_slide_pct']}% | 笼统出处盖章 {m['vague_source_stamp_pct']}% | 生造黑话 {len(f['stiff_coinage_hits'])}处",
+        f"AI味指标：底栏重复 {m['bottom_bar_pct']}% | 满屏色块页 {m['color_block_overload_slide_pct']}% | 字色花哨页 {m['rainbow_text_slide_pct']}%（正文彩字 {m['body_chromatic_text_pct']}%）| 大表占比 {m['large_table_pct']}% | 原生柱图占比 {m['native_chart_pct']}% | 中文句号密度 {m['cn_period_per_1k_cjk']}‰ | 卡片≤12pt页 {m['small_card_text_slide_pct']}% | 笼统出处盖章 {m['vague_source_stamp_pct']}% | 生造黑话 {len(f['stiff_coinage_hits'])}处",
         "预判红灯提示（须结合视觉渲染与逐页默读终审）："
         + " ".join(f"{k}={v}" for k, v in sh.items()),
     ]
@@ -1453,6 +1768,18 @@ def format_scan_summary(res: dict) -> str:
     if f.get("color_block_overload_slides"):
         sample_cb = ", ".join(f"p{x['slide']}({x['blocks']}块/{x['area_pct']}%)" for x in f["color_block_overload_slides"][:6])
         lines.append(f"⚠ [S9/E1/C2 满屏色块/底色卡片偏多预警] ({len(f['color_block_overload_slides'])}页，建议改纯白底+极细分隔线留白)：{sample_cb}")
+    if (
+        (m.get("rainbow_text_slide_pct", 0.0) >= 12.0 and len(f.get("rainbow_text_slides", [])) >= 3)
+        or (m.get("body_chromatic_text_pct", 0.0) >= 35.0 and len(m.get("deck_major_text_hues", [])) >= 3 and m.get("heavy_colored_prose_slide_pct", 0.0) >= 25.0)
+    ):
+        sample_rb = ", ".join(
+            f"p{x['slide']}({'+'.join(_HUE_ZH.get(h, h) for h in x['hues'][:4])}/{x['chrom_pct']}%)"
+            for x in f.get("rainbow_text_slides", [])[:6]
+        )
+        hues_str = "/".join(_HUE_ZH.get(h, h) for h in m.get("deck_major_text_hues", []))
+        lines.append(
+            f"⚠ [S9/E1/E3 字色花哨预警] (正文彩字 {m.get('body_chromatic_text_pct')}%，单页≥3色相 {m.get('rainbow_text_slide_pct')}%，主要色相：{hues_str or '多色'}；建议正文回归黑/深灰打底，单页限 1–2 种语义色；代码/公式图例色码除外)：{sample_rb or '多页高彩正文'}"
+        )
     if f.get("bloated_outline_slides"):
         sample_ol = ", ".join(
             f"p{x['slide']}「{x['title']}」({x['en_words'] if lang=='en' else x['zh_units']}{'词' if lang=='en' else '字'})"
@@ -1736,7 +2063,7 @@ def assess(record: dict, rubric: dict) -> dict:
         for d in "ABCDEFGH"
     }
 
-    # 6. Tier & Target verdict (identical to Excel v2.5 formulas!)
+    # 6. Tier & Target verdict (identical to Excel v2.6 formulas!)
     if blocked_vetoes:
         tier = "D 级｜阻断交付"
         target_met = "阻断未达标"
@@ -1887,18 +2214,18 @@ def diff_rounds(a: dict, b: dict) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--rubric", type=Path, default=RUBRIC_JSON, help="v2.5 量表 JSON 路径")
+    parser.add_argument("--rubric", type=Path, default=RUBRIC_JSON, help="v2.6 量表 JSON 路径")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_guide = sub.add_parser("guide", help="输出 v2.5 评分锚点、否决项与指纹规则")
+    p_guide = sub.add_parser("guide", help="输出 v2.6 评分锚点、否决项与指纹规则")
     p_guide.add_argument("--genre", help="按体裁过滤 H 项：01 / 02 / 03 / 04 / other")
     p_guide.add_argument("--format", choices=("md", "json"), default="md")
 
-    p_scan = sub.add_parser("scan", help="无依赖解析 .pptx XML 预检 S1–S13、中英字数密度、同题拆页率、满屏色块、目录页冗杂、卡片 ≤12pt 小字、局促页脚、嵌入大图清单、标题套娃、嵌入链接、生造黑话与复读")
+    p_scan = sub.add_parser("scan", help="无依赖解析 .pptx XML 预检 S1–S13、中英字数密度、同题拆页率、满屏色块、花哨彩虹字色、目录页冗杂、卡片 ≤12pt 小字、局促页脚、嵌入大图清单、标题套娃、嵌入链接、生造黑话与复读")
     p_scan.add_argument("pptx", type=Path, help="待检 .pptx 文件路径")
     p_scan.add_argument("-o", "--output", type=Path, help="完整预检结果写入 JSON 文件")
 
-    p_init = sub.add_parser("init", help="建立一轮 v2.5 空评审记录 JSON")
+    p_init = sub.add_parser("init", help="建立一轮 v2.6 空评审记录 JSON")
     p_init.add_argument("--deck", required=True, help="稿件名或版本号")
     p_init.add_argument("--genre", required=True, help="体裁：01 / 02 / 03 / 04 / other")
     p_init.add_argument("--pages", type=int, required=True, help="本次评审页数（全评或抽检页数）")
